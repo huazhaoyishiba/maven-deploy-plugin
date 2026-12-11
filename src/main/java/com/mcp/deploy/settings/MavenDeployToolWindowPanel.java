@@ -2,7 +2,6 @@ package com.mcp.deploy.settings;
 
 import com.intellij.icons.AllIcons;
 import com.intellij.notification.Notification;
-import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
@@ -11,7 +10,7 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.util.ThrowableComputable;
 import com.intellij.openapi.ui.Messages;
-import com.intellij.openapi.util.Disposer;
+import com.intellij.openapi.util.CheckedDisposable;
 import com.intellij.ui.JBColor;
 import com.intellij.ui.components.*;
 import com.intellij.ui.table.JBTable;
@@ -87,9 +86,9 @@ public class MavenDeployToolWindowPanel extends JPanel {
     private MavenDeploySettings.ServerConfig editingServer;
     private MavenDeploySettings.ServerConfig verifiedHost;
     private int formGeneration;
-    private final Disposable lifetime;
+    private final CheckedDisposable lifetime;
 
-    MavenDeployToolWindowPanel(Project project, Disposable lifetime, GlobalDeploySettings globalSettings) {
+    MavenDeployToolWindowPanel(Project project, CheckedDisposable lifetime, GlobalDeploySettings globalSettings) {
         super(new BorderLayout());
         this.project = project;
         this.globalSettings = globalSettings;
@@ -104,10 +103,11 @@ public class MavenDeployToolWindowPanel extends JPanel {
 
         add(cardPanel, BorderLayout.CENTER);
 
+        Runnable settingsChanged = () -> SwingUtilities.invokeLater(() -> {
+            if (!lifetime.isDisposed()) refreshTable();
+        });
         ApplicationManager.getApplication().getMessageBus().connect(lifetime)
-            .subscribe(GlobalDeploySettings.CHANGED, () -> SwingUtilities.invokeLater(() -> {
-                if (!Disposer.isDisposed(lifetime)) refreshTable();
-            }));
+            .subscribe(GlobalDeploySettings.CHANGED, settingsChanged);
         showList();
     }
 
@@ -584,7 +584,7 @@ public class MavenDeployToolWindowPanel extends JPanel {
     }
 
     private boolean currentForm(int generation) {
-        return generation == formGeneration && !Disposer.isDisposed(lifetime);
+        return generation == formGeneration && !lifetime.isDisposed();
     }
 
     private String fingerprintFor(MavenDeploySettings.ServerConfig server) {
@@ -767,7 +767,9 @@ public class MavenDeployToolWindowPanel extends JPanel {
                     LOG.error("上传到 " + server.getDisplayLabel() + " 异常", t);
                 } finally {
                     int done = completed.incrementAndGet();
-                    ApplicationManager.getApplication().invokeLater(() -> progressBar.setValue(done));
+                    ApplicationManager.getApplication().invokeLater(() -> {
+                        if (!lifetime.isDisposed()) progressBar.setValue(done);
+                    });
                     latch.countDown();
                 }
             }, "maven-deploy-manual-upload-" + server.getDisplayLabel());
@@ -784,15 +786,16 @@ public class MavenDeployToolWindowPanel extends JPanel {
             int ok = success.get();
             int failed = fail.get();
             ApplicationManager.getApplication().invokeLater(() -> {
-                uploading = false;
-                uploadSelectedBtn.setEnabled(true);
-                progressBar.setVisible(false);
                 if (started != null) {
                     try {
                         started.expire();
                     } catch (Exception ignored) {
                     }
                 }
+                if (lifetime.isDisposed()) return;
+                uploading = false;
+                uploadSelectedBtn.setEnabled(true);
+                progressBar.setVisible(false);
                 if (failed == 0) {
                     statusLabel.setText("全部部署成功: " + ok + " 台");
                     statusLabel.setForeground(JBColor.GREEN);
