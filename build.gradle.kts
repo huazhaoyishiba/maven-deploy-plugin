@@ -38,6 +38,9 @@ intellij {
 }
 
 tasks {
+    buildPlugin {
+        from(layout.projectDirectory.file("LICENSE"))
+    }
     buildSearchableOptions {
         enabled = false
     }

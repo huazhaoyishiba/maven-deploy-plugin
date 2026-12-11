@@ -215,3 +215,7 @@ SSH 校验已确认的主机指纹并连接（超时只作用于连接阶段）
 - IntelliJ Platform SDK
 - JSch（mwiede 维护版 0.2.26）：SSH/SFTP，支持 ed25519 / rsa-sha2
 - gradle-intellij-plugin
+
+## 开源协议
+
+Maven Deploy 的项目代码采用 MIT 许可证。随插件分发的第三方依赖适用各自的许可证。[查看 MIT 许可证全文](LICENSE)
