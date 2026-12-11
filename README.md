@@ -50,7 +50,7 @@ Tasks → intellij → runIde
 gradle buildPlugin
 ```
 
-产物在 `build/distributions/` 下。
+发布包位于 `build/distributions/maven-deploy-plugin-<版本号>.zip`，文件名和包内插件版本都取自 `build.gradle.kts` 的项目版本。
 
 ### 4. 跑单元测试
 

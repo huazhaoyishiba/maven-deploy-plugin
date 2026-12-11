@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "com.mcp.deploy"
-version = "1.2.0"
+version = "1.2.1"
 
 repositories {
     mavenCentral()
@@ -51,6 +51,14 @@ tasks {
         sinceBuild.set("222")
         untilBuild.set("242.*")
         changeNotes.set("""
+        <h3>v1.2.1</h3>
+        <ul>
+          <li>更新 JAR 前，先在服务器同目录按日期和时分秒备份旧版。备份失败会停止替换。</li>
+          <li>自动部署从本次 Maven 构建输出中选包。无法确定唯一 JAR 时跳过上传并说明原因。</li>
+          <li>SSH 密码和私钥口令由 IDEA PasswordSafe 保存。升级后，请为已有服务器测试连接、确认主机指纹并保存配置。</li>
+          <li>JAR 更新后，若上传后命令失败或执行结果未知，会通知用户并停止自动重试。</li>
+          <li>修复 IDEA 工具窗口的设置变更订阅报错，并替换已弃用的生命周期 API。</li>
+        </ul>
         <h3>v1.2.0</h3>
         <ul>
           <li>服务器列表、启用插件和自动上传开关由当前 IDEA 的所有项目共享。首次使用时可自动沿用旧项目配置。</li>
