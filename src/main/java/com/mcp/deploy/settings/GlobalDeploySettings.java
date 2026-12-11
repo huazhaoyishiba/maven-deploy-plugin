@@ -13,6 +13,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
+import java.util.Objects;
 
 /** 当前 IDE 实例中所有项目共用的部署配置。 */
 @State(
@@ -23,26 +24,79 @@ public final class GlobalDeploySettings implements PersistentStateComponent<Mave
 
     public static final Topic<Runnable> CHANGED = Topic.create("Maven Deploy settings changed", Runnable.class);
 
+    private static final String GLOBAL = "global";
+    private final DeployCredentials credentials;
+    private boolean credentialsLoaded;
+
+    public GlobalDeploySettings() {
+        this(new DeployCredentials(com.intellij.ide.passwordSafe.PasswordSafe::getInstance));
+    }
+
+    GlobalDeploySettings(DeployCredentials credentials) {
+        this.credentials = credentials;
+    }
+
     private MavenDeploySettings state = new MavenDeploySettings();
 
     public static GlobalDeploySettings getInstance(@NotNull Project project) {
         GlobalDeploySettings global = ApplicationManager.getApplication().getService(GlobalDeploySettings.class);
-        if (!global.isInitialized()
-            && global.importLegacyIfNeeded(project.getService(MavenDeploySettings.class))) {
+        if (global.prepare(project.getService(MavenDeploySettings.class), project.getLocationHash())) {
             publishChange();
         }
         return global;
     }
 
-    private synchronized boolean isInitialized() {
-        return state.initialized;
+    /** PasswordSafe may prompt on the EDT. Keep state snapshots and checkbox changes available during I/O. */
+    boolean prepare(MavenDeploySettings legacy, String projectScope) {
+        synchronized (credentials) {
+            loadGlobalCredentials();
+            MavenDeploySettings imported;
+            synchronized (legacy) {
+                imported = legacy.copy();
+            }
+            boolean importing;
+            synchronized (this) {
+                importing = !state.initialized && !imported.servers.isEmpty();
+            }
+            for (ServerConfig server : imported.servers) {
+                if (!server.credentialsInSafe) {
+                    credentials.save(projectScope, server);
+                    synchronized (legacy) {
+                        int index = legacy.servers.indexOf(server);
+                        if (index >= 0 && legacy.servers.get(index).hasSameFormValues(server)) {
+                            legacy.servers.get(index).credentialsInSafe = true;
+                        }
+                    }
+                } else if (importing) {
+                    credentials.load(projectScope, server);
+                }
+            }
+            if (!importing) return false;
+            for (ServerConfig server : imported.servers) credentials.save(GLOBAL, server);
+            synchronized (this) {
+                if (state.initialized) return false;
+                imported.initialized = true;
+                state = imported;
+            }
+            return true;
+        }
     }
 
-    synchronized boolean importLegacyIfNeeded(MavenDeploySettings legacy) {
-        if (state.initialized || legacy.servers.isEmpty()) return false;
-        state = legacy.copy();
-        state.initialized = true;
-        return true;
+    /** Caller serializes credential operations on credentials. */
+    private void loadGlobalCredentials() {
+        if (credentialsLoaded) return;
+        MavenDeploySettings loaded = snapshot();
+        for (ServerConfig server : loaded.servers) {
+            if (server.credentialsInSafe) credentials.load(GLOBAL, server);
+            else credentials.save(GLOBAL, server);
+            synchronized (this) {
+                ServerConfig current = state.servers.get(state.servers.indexOf(server));
+                current.password = server.password;
+                current.keyPassphrase = server.keyPassphrase;
+                current.credentialsInSafe = true;
+            }
+        }
+        credentialsLoaded = true;
     }
 
     public synchronized MavenDeploySettings snapshot() {
@@ -50,16 +104,29 @@ public final class GlobalDeploySettings implements PersistentStateComponent<Mave
     }
 
     @Override
-    public MavenDeploySettings getState() {
-        return snapshot();
+    public synchronized MavenDeploySettings getState() {
+        return state.getState();
     }
 
     @Override
     public void loadState(@NotNull MavenDeploySettings saved) {
-        synchronized (this) {
-            state = saved.copy();
+        boolean wasLoaded;
+        synchronized (credentials) {
+            wasLoaded = credentialsLoaded;
+            saved.migrateIfNeeded();
+            synchronized (this) {
+                state = saved.copy();
+            }
+            credentialsLoaded = false;
         }
-        publishChange();
+        if (wasLoaded) {
+            ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                synchronized (credentials) {
+                    loadGlobalCredentials();
+                }
+                publishChange();
+            });
+        }
     }
 
     public void setPluginEnabled(boolean enabled) {
@@ -72,31 +139,53 @@ public final class GlobalDeploySettings implements PersistentStateComponent<Mave
 
     /** original 为打开表单时的快照。记录已删除或在其他窗口编辑过时返回 false。 */
     public boolean saveServer(ServerConfig server, @Nullable ServerConfig original) {
-        synchronized (this) {
-            int index = state.servers.indexOf(server);
+        synchronized (credentials) {
+            loadGlobalCredentials();
             ServerConfig updated = server.copy();
-            if (original == null) {
-                if (index >= 0) return false;
-                state.servers.add(updated);
-            } else {
-                if (index < 0 || !server.equals(original)) return false;
-                ServerConfig current = state.servers.get(index);
-                if (!current.hasSameFormValues(original)) return false;
-                updated.autoUpload = current.autoUpload;
-                state.servers.set(index, updated);
+            ServerConfig current;
+            synchronized (this) {
+                int index = state.servers.indexOf(server);
+                current = index < 0 ? null : state.servers.get(index);
+                if (original == null && current != null) return false;
+                if (original != null && (current == null || !server.equals(original)
+                    || !current.hasSameFormValues(original))) return false;
             }
-            state.initialized = true;
+            if (current == null || !Objects.equals(current.password, updated.password)
+                || !Objects.equals(current.keyPassphrase, updated.keyPassphrase)) {
+                credentials.save(GLOBAL, updated);
+            }
+            updated.credentialsInSafe = true;
+            synchronized (this) {
+                if (current == null) {
+                    state.servers.add(updated);
+                } else {
+                    updated.autoUpload = current.autoUpload;
+                    state.servers.set(state.servers.indexOf(current), updated);
+                }
+                state.initialized = true;
+            }
         }
         publishChange();
         return true;
     }
 
     public void removeServers(List<String> ids) {
-        synchronized (this) {
-            if (!state.servers.removeIf(server -> ids.contains(server.id))) return;
-            state.initialized = true;
+        boolean removed = false;
+        try {
+            synchronized (credentials) {
+                for (ServerConfig server : snapshot().servers) {
+                    if (!ids.contains(server.id)) continue;
+                    credentials.remove(GLOBAL, server);
+                    synchronized (this) {
+                        state.servers.remove(server);
+                        state.initialized = true;
+                    }
+                    removed = true;
+                }
+            }
+        } finally {
+            if (removed) publishChange();
         }
-        publishChange();
     }
 
     public void setAutoUpload(String id, boolean enabled) {

@@ -1,5 +1,8 @@
 package com.mcp.deploy.settings;
 
+import com.intellij.credentialStore.CredentialAttributes;
+import com.intellij.credentialStore.CredentialStore;
+import com.intellij.credentialStore.Credentials;
 import com.intellij.mock.MockApplication;
 import com.intellij.mock.MockProject;
 import com.intellij.openapi.Disposable;
@@ -18,6 +21,18 @@ import static org.junit.jupiter.api.Assertions.*;
 class GlobalDeploySettingsTest {
     private final Disposable lifetime = Disposer.newDisposable();
     private MockApplication application;
+    private final java.util.Map<CredentialAttributes, String> passwords = new java.util.HashMap<>();
+    private final DeployCredentials credentials = new DeployCredentials(() -> new CredentialStore() {
+        public Credentials get(CredentialAttributes key) {
+            String value = passwords.get(key);
+            return value == null ? null : new Credentials(null, value);
+        }
+
+        public void set(CredentialAttributes key, Credentials value) {
+            if (value == null) passwords.remove(key);
+            else passwords.put(key, value.getPasswordAsString());
+        }
+    });
 
     @BeforeEach
     void startApplication() {
@@ -31,7 +46,7 @@ class GlobalDeploySettingsTest {
 
     @Test
     void twoProjectsShareTheSameServiceAndReceiveChanges() throws Exception {
-        GlobalDeploySettings shared = new GlobalDeploySettings();
+        GlobalDeploySettings shared = new GlobalDeploySettings(credentials);
         application.registerService(GlobalDeploySettings.class, shared);
         MockProject emptyProject = new MockProject(null, lifetime);
         emptyProject.registerService(MavenDeploySettings.class, new MavenDeploySettings());
@@ -57,8 +72,8 @@ class GlobalDeploySettingsTest {
 
     @Test
     void firstConfiguredProjectSuppliesTheSharedSettings() {
-        GlobalDeploySettings shared = new GlobalDeploySettings();
-        assertFalse(shared.importLegacyIfNeeded(new MavenDeploySettings()));
+        GlobalDeploySettings shared = new GlobalDeploySettings(credentials);
+        assertFalse(shared.prepare(new MavenDeploySettings(), "legacy"));
 
         MavenDeploySettings legacy = new MavenDeploySettings();
         legacy.sshHost = "example.test";
@@ -70,7 +85,9 @@ class GlobalDeploySettingsTest {
         legacy.connectTimeout = 25;
         MavenDeploySettings oldProject = new MavenDeploySettings();
         oldProject.loadState(legacy);
-        assertTrue(shared.importLegacyIfNeeded(oldProject));
+        assertTrue(shared.prepare(oldProject, "legacy"));
+        assertEquals("", oldProject.getState().servers.get(0).password);
+        assertEquals("", shared.getState().servers.get(0).password);
 
         MavenDeploySettings view = shared.snapshot();
         assertFalse(view.pluginEnabled);
@@ -84,7 +101,7 @@ class GlobalDeploySettingsTest {
 
         server.host = "another.example.test";
         assertEquals("example.test", shared.snapshot().servers.get(0).host);
-        assertFalse(shared.importLegacyIfNeeded(oldProject));
+        assertFalse(shared.prepare(oldProject, "legacy"));
     }
 
     @Test
@@ -96,13 +113,14 @@ class GlobalDeploySettingsTest {
         server.remoteCommand = "echo done";
         oldProject.servers.add(server);
 
-        GlobalDeploySettings initial = new GlobalDeploySettings();
-        assertTrue(initial.importLegacyIfNeeded(oldProject));
-        GlobalDeploySettings restored = new GlobalDeploySettings();
+        GlobalDeploySettings initial = new GlobalDeploySettings(credentials);
+        assertTrue(initial.prepare(oldProject, "legacy"));
+        GlobalDeploySettings restored = new GlobalDeploySettings(credentials);
         var state = initial.getState();
+        assertEquals("", state.servers.get(0).keyPassphrase);
         restored.loadState(XmlSerializer.deserialize(XmlSerializer.serialize(state), state.getClass()));
 
-        assertFalse(restored.importLegacyIfNeeded(oldProject));
+        assertFalse(restored.prepare(oldProject, "legacy"));
         MavenDeploySettings.ServerConfig saved = restored.snapshot().servers.get(0);
         assertEquals(server.id, saved.id);
         assertEquals("app.jar", saved.remoteFileName);
@@ -112,8 +130,41 @@ class GlobalDeploySettingsTest {
     }
 
     @Test
+    void failedLegacyMigrationKeepsOriginalSecretsForRetry() {
+        GlobalDeploySettings locked = new GlobalDeploySettings(new DeployCredentials(() -> {
+            throw new IllegalStateException("locked");
+        }));
+        MavenDeploySettings legacy = new MavenDeploySettings();
+        MavenDeploySettings.ServerConfig server = new MavenDeploySettings.ServerConfig();
+        server.password = "old-secret";
+        legacy.servers.add(server);
+        assertThrows(IllegalStateException.class, () -> locked.prepare(legacy, "project"));
+        assertEquals("old-secret", legacy.getState().servers.get(0).password);
+        assertFalse(locked.getState().initialized);
+    }
+
+    @Test
+    void oldGlobalXmlMigratesAndDeletedCredentialIsRemoved() {
+        MavenDeploySettings previous = new MavenDeploySettings();
+        MavenDeploySettings.ServerConfig server = new MavenDeploySettings.ServerConfig();
+        server.password = "password";
+        server.keyPassphrase = "passphrase";
+        previous.servers.add(server);
+        previous.initialized = true;
+        GlobalDeploySettings shared = new GlobalDeploySettings(credentials);
+        shared.loadState(previous);
+        shared.prepare(new MavenDeploySettings(), "project");
+        var saved = shared.getState().servers.get(0);
+        assertEquals("", saved.password);
+        assertEquals("", saved.keyPassphrase);
+        assertEquals(1, passwords.size());
+        shared.removeServers(List.of(server.id));
+        assertTrue(passwords.isEmpty());
+    }
+
+    @Test
     void simultaneousEditsPreserveSwitchesAndDeletionSurvivesRestart() {
-        GlobalDeploySettings shared = new GlobalDeploySettings();
+        GlobalDeploySettings shared = new GlobalDeploySettings(credentials);
         MavenDeploySettings.ServerConfig original = new MavenDeploySettings.ServerConfig();
         assertTrue(shared.saveServer(original, null));
         MavenDeploySettings.ServerConfig edit = original.copy();
@@ -125,12 +176,12 @@ class GlobalDeploySettingsTest {
         shared.removeServers(List.of(edit.id));
         assertFalse(shared.saveServer(edit, edit));
 
-        GlobalDeploySettings restored = new GlobalDeploySettings();
+        GlobalDeploySettings restored = new GlobalDeploySettings(credentials);
         var state = shared.getState();
         restored.loadState(XmlSerializer.deserialize(XmlSerializer.serialize(state), state.getClass()));
         MavenDeploySettings legacy = new MavenDeploySettings();
         legacy.servers.add(original);
-        assertFalse(restored.importLegacyIfNeeded(legacy));
+        assertFalse(restored.prepare(legacy, "legacy"));
         assertTrue(restored.snapshot().servers.isEmpty());
     }
 }

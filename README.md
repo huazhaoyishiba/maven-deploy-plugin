@@ -6,7 +6,7 @@ IntelliJ IDEA 插件 — 监听 Maven **打包**完成，自动通过 SSH 将 ja
 
 - 🔍 **只在 Maven `package` / `install` / `deploy` 成功后才自动上传**（`clean`、`compile`、`test` 等目标不会触发）
 - 🔐 SSH 密码认证 + 密钥认证（支持 ed25519 / rsa-sha2，适配新版 OpenSSH 服务端）
-- 📦 多模块项目按「本次构建的模块目录 + 最新产物」精确选择 jar
+- 📦 自动部署使用本次 Maven 构建明确报告的唯一可部署 JAR
 - ⚡ 打包成功后并发 SFTP 上传到多台服务器，带进度与结果通知
 - 🔧 上传后可执行远程命令（如 `systemctl restart xxx`）
 - 💬 上传**开始**时就弹通知（jar 名/大小/目标服务器），结束后收起并给结果，不会“静默一阵子”
@@ -26,7 +26,13 @@ IntelliJ IDEA 插件 — 监听 Maven **打包**完成，自动通过 SSH 将 ja
 File → Open → 选择 D:\mc\maven-deploy-plugin 目录
 ```
 
-IDEA 会自动识别为 Gradle 项目并下载依赖。
+Gradle 默认下载并缓存用于编译和调试插件的 IDEA Community 2023.3.8。若要复用已安装的 IDE，在项目根目录创建仅本机生效的 `local.properties`。例如：
+
+```properties
+idea.localPath=D:/software/idea/IntelliJ IDEA 2023.1
+```
+
+填写包含 `product-info.json` 的安装目录，保存后重新加载 Gradle 项目。
 
 ### 2. 运行 / 调试插件
 
@@ -92,9 +98,10 @@ maven-deploy-plugin/
 2. 点击「新建」配置 SSH 连接信息：
    - 主机地址 / 端口 / 用户名
    - 密码 或 私钥路径（二选一，都填则优先私钥）
-3. 配置上传目录、**上传后的文件名**，勾选「自动」列表示该服务器参与自动部署
-4. 顶部勾选「全局启用」
-5. 正常执行 Maven 打包（`package` / `install` / `deploy`），成功后自动上传
+3. 点击「测试连接」，与服务器管理员核对显示的 SHA-256 主机指纹，然后保存配置。升级后已有服务器也需要确认一次。密码和私钥口令由 IDEA PasswordSafe 保存。
+4. 配置上传目录、**上传后的文件名**，勾选「自动」列表示该服务器参与自动部署
+5. 顶部勾选「全局启用」
+6. 正常执行 Maven 打包（`package` / `install` / `deploy`），成功后自动上传
 
 从 **1.2.0** 起，同一套 IDEA 用户配置下的所有项目共享服务器列表、认证信息、上传目录、远端文件名、上传后命令、连接超时和开关。在一个项目里新增、编辑或删除服务器，其他已打开的项目也会更新。
 
@@ -104,16 +111,11 @@ maven-deploy-plugin/
 
 > 「上传选中」按钮是**手动**触发一次上传，与自动上传互不影响。
 
-### 上传哪个 jar：固定取最新构建的
+### 自动部署和手动上传如何选包
 
-没有“选哪个 jar”的配置项，规则写死为**取最新构建的可部署 jar**：
+自动部署读取本次 Maven 进程的打包输出，例如 `Building jar: …` 或 Spring Boot 的 `Replacing main artifact … with repackaged archive`。只有输出能确定项目内唯一可部署 JAR 时才上传。多个模块都产出 JAR、静默构建或增量构建没有报告产物时，通知会说明跳过原因。可以单独打包要部署的模块。
 
-- 搜索顺序：本次 Maven 运行的模块 `target` → 项目根 `target` → 项目内任意模块 `target`（取最新）
-- 自动排除：`*-sources.jar`、`*-javadoc.jar`、`*-tests.jar`、`original-*.jar`、`*.jar.original`、`*-plain.jar`
-- 多个候选时按**修改时间**取最新（Spring Boot 的 `repackage` 会把 thin jar 改名成 `.jar.original`，正好被排除）
-
-所以 `document-chunker-1.0.0.jar` 这种名字不用配置，打包出来就直接传它。
-如果只想改**上传后**的名字，用下面服务器配置里的「远端文件名」。
+「上传选中」沿用手动查找规则，先查项目根 `target`，再查模块 `target`，选择最新的可部署 JAR。两种方式都会排除源码包、测试包、Javadoc、`original-*.jar` 和 `*-plain.jar`。
 
 ### 自定义远端文件名（重命名）
 
@@ -168,21 +170,21 @@ ExecutionListener.processTerminated()
      ↓ 目标里没有 package/install/deploy → 直接跳过，不上传
      ↓ exitCode == 0?
      ↓
-按「本次构建的模块目录 → 项目根 → 任意 target」顺序找最新 jar
+从本次构建输出确认唯一可部署 JAR
      ↓
-SSH 连接（超时只作用于连接阶段）
+SSH 校验已确认的主机指纹并连接（超时只作用于连接阶段）
      ↓
 远端目录归一化：~ 展开为 home，相对路径按 home 解析
      ↓
 按「远端文件名」模板生成文件名（留空=本地名，支持 ${jar}/${name}/${version}）
      ↓
-上传到 xxx.jar.maven-deploy.tmp → 校验大小 → mv -f 原子替换
+上传到同目录的独立临时文件 → 校验大小 → 安全替换目标文件
      ↓
 可选远程命令
      ↓
 弹通知：开始上传（含 jar 名/大小/目标服务器）→ 结束收起 → 成功/失败结果
      ↓
-失败自动重试（最多 3 次）
+传输失败最多尝试 3 次。替换结果未知、上传后命令失败或结果未知时停止。
 ```
 
 ## 排查：上传不生效 / 上传失败
@@ -192,15 +194,15 @@ SSH 连接（超时只作用于连接阶段）
 | 现象 | 日志线索 | 原因与处理 |
 |------|----------|------------|
 | 打包成功但完全没上传 | `跳过自动上传：本次 Maven 运行不是打包` | 本次运行的目标里没有 `package/install/deploy`（例如只跑了 `clean`）；或运行配置是「Application/Spring Boot」等其他类型，插件只监听 Maven 运行配置 |
-| 打包成功但没上传 | `已打包成功，但没有找到可上传的 jar` + `选取规则: target 下最新构建的可部署 jar` | `target` 下没有可部署 jar（被 `clean` 删掉、只跑了 `compile`），或只留下 `*-sources` / `original-*`；提示里会列出**实际找到的 jar**，先跑一次 `package` |
+| 打包成功但没上传 | `Maven 部署未执行` | 查看通知中的原因。多个模块都有产物时，单独打包目标模块；输出没有产物路径时，可手动上传。 |
 | 上传失败：认证失败 | `Auth fail` | 用户名/密码或私钥错误；私钥填了但服务端只接受密码时，密码需一并填写 |
 | 上传失败：算法协商 | `Algorithm negotiation fail` | 服务端禁用旧算法（OpenSSH 8.8+ 默认禁用 `ssh-rsa`）；v1.1.0 起换用 mwiede JSch，支持 `rsa-sha2-256/512` 与 ed25519 |
 | 上传失败：私钥无法识别 | `invalid privatekey` | 私钥格式不受支持或私钥有 passphrase 未填；建议使用 OpenSSH 格式的 `id_ed25519` / `id_rsa` |
 | 上传失败：目录不存在 / 权限不足 | `No such file` / `Permission denied` | 检查远程目录属主与权限；`~/app` 与 `app` 会按登录用户 home 解析 |
-| 上传到一半失败 / 线上 jar 损坏 | `上传不完整` / `传输结束` 之后无 `上传完成` | v1.1.0 起先写临时文件再 `mv -f` 原子替换，没完成不会覆盖旧 jar；重试 3 次仍失败会弹错误通知 |
+| 替换失败 | `未能确认安全替换` | 检查远端目录权限及重命名支持。插件只清理自己的临时文件。 |
 | 上传失败：远端文件名非法 | `远端文件名配置有误` / `文件名不能包含路径分隔符` | 「远端文件名」填了带 `/` 的名字或未识别的占位符（如 `${nmae}`）；保存表单时也会拦截 |
 | 大 jar 上传超时 | `SocketTimeoutException: Read timed out` | 旧版本把 SSH 读超时设成 10 秒，传输慢时被打断；v1.1.0 起传输阶段不设读超时 |
-| 多模块上传了错误的 jar | 日志里的 `准备上传 jar=...` | 旧版本按「target 下体积最大的 jar」猜，容易选到 `*-shaded`；现在按最新构建时间选，并优先本次构建模块目录 |
+| 服务重启失败 | `JAR 已更新` | 检查命令退出码和服务状态。命令结果未知时，确认服务状态后再决定是否重试。 |
 
 如果日志里没有任何 `MavenDeployExecutionListener` 记录，请检查面板顶部的「全局启用」和服务器的「自动」开关，并确认本次打包使用了 IDEA 内的 Maven 工具窗口或运行配置。
 

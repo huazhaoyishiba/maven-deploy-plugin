@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("java")
     id("org.jetbrains.intellij") version "1.17.4"
@@ -18,9 +20,16 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.10.2")
 }
 
+val localIdea = providers.fileContents(layout.projectDirectory.file("local.properties")).asText.orNull
+    ?.reader()?.let { Properties().apply { load(it) }.getProperty("idea.localPath") }
+
 intellij {
-    version.set("2023.3.8")
-    type.set("IC") // Community Edition
+    if (localIdea.isNullOrBlank()) {
+        version.set("2023.3.8")
+        type.set("IC")
+    } else {
+        localPath.set(localIdea)
+    }
     plugins.set(listOf(
         "org.jetbrains.idea.maven" // Maven 支持
     ))

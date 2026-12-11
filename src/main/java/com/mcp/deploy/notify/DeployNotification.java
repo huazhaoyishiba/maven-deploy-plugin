@@ -42,7 +42,7 @@ public final class DeployNotification {
         NotificationType type = failed == 0 ? NotificationType.INFORMATION : NotificationType.WARNING;
         String content = "共 " + total + " 台服务器，成功 " + success + " 台，失败 " + failed + " 台。"
             + (failed == 0 ? "" : "\n失败原因见上方错误通知，或 idea.log 里的 [SshUploader] 日志。");
-        notify(project, failed == 0 ? "Maven 部署完成" : "Maven 部署部分失败", content, type);
+        notify(project, failed == 0 ? "Maven 部署完成" : (success == 0 ? "Maven 部署失败" : "Maven 部署部分失败"), content, type);
     }
 
     /**

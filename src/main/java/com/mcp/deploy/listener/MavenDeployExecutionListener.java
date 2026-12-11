@@ -3,6 +3,10 @@ package com.mcp.deploy.listener;
 import com.intellij.execution.ExecutionListener;
 import com.intellij.execution.configurations.RunConfiguration;
 import com.intellij.execution.process.ProcessHandler;
+import com.intellij.execution.process.ProcessAdapter;
+import com.intellij.execution.process.ProcessEvent;
+import com.intellij.execution.process.ProcessOutputType;
+import com.intellij.openapi.util.Key;
 import com.intellij.execution.runners.ExecutionEnvironment;
 import com.intellij.notification.Notification;
 import com.intellij.openapi.application.ApplicationManager;
@@ -12,10 +16,11 @@ import com.mcp.deploy.notify.DeployNotification;
 import com.mcp.deploy.settings.GlobalDeploySettings;
 import com.mcp.deploy.settings.MavenDeploySettings;
 import com.mcp.deploy.ssh.SshUploader;
-import com.mcp.deploy.util.JarResolver;
+import com.mcp.deploy.util.MavenBuildArtifacts;
 import com.mcp.deploy.util.MavenGoalParser;
 import org.jetbrains.annotations.NotNull;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -49,6 +54,33 @@ public class MavenDeployExecutionListener implements ExecutionListener {
     private static final long DUPLICATE_WINDOW_MS = 5_000L;
 
     private static final Map<String, Long> RECENT_TRIGGERS = new ConcurrentHashMap<>();
+
+    private static final Key<MavenBuildArtifacts> ARTIFACTS = Key.create("maven.deploy.build.artifacts");
+
+    @Override
+    public void processStarting(@NotNull String executorId, @NotNull ExecutionEnvironment env,
+                                @NotNull ProcessHandler handler) {
+        observeBuild(env, handler);
+    }
+
+    @Override
+    public void processStarted(@NotNull String executorId, @NotNull ExecutionEnvironment env,
+                               @NotNull ProcessHandler handler) {
+        observeBuild(env, handler);
+    }
+
+    private static void observeBuild(ExecutionEnvironment env, ProcessHandler handler) {
+        if (!(env.getRunProfile() instanceof RunConfiguration config)
+            || !config.getType().getId().toLowerCase(Locale.ROOT).contains("maven")) return;
+        MavenBuildArtifacts artifacts = new MavenBuildArtifacts();
+        if (handler.putUserDataIfAbsent(ARTIFACTS, artifacts) != artifacts) return;
+        handler.addProcessListener(new ProcessAdapter() {
+            @Override
+            public void onTextAvailable(@NotNull ProcessEvent event, @NotNull Key outputType) {
+                if (ProcessOutputType.isStdout(outputType)) artifacts.append(event.getText());
+            }
+        });
+    }
 
     @Override
     public void processTerminated(@NotNull String executorId,
@@ -92,48 +124,36 @@ public class MavenDeployExecutionListener implements ExecutionListener {
             return;
         }
 
-        MavenDeploySettings settings = GlobalDeploySettings.getInstance(project).snapshot();
+        MavenBuildArtifacts artifacts = handler.getUserData(ARTIFACTS);
+        ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            if (project.isDisposed()) return;
+            MavenDeploySettings settings;
+            try {
+                settings = GlobalDeploySettings.getInstance(project).snapshot();
+            } catch (RuntimeException e) {
+                LOG.warn("读取部署配置失败", e);
+                notifyWarning(project, "Maven 部署未执行", "读取部署配置失败，请检查 IDEA 密码存储设置及日志。");
+                return;
+            }
+            handleBuildSuccess(project, configName, artifacts, settings);
+        });
+    }
+
+    private void handleBuildSuccess(Project project, String configName, MavenBuildArtifacts artifacts,
+                                    MavenDeploySettings settings) {
         if (!settings.pluginEnabled) return;
         List<MavenDeploySettings.ServerConfig> targets = settings.servers.stream()
             .filter(server -> server.autoUpload).toList();
         if (targets.isEmpty()) return;
 
-        String hitGoal = goals.isEmpty()
-            ? String.valueOf(MavenGoalParser.nameSuggestsPackaging(configName))
-            : String.valueOf(MavenGoalParser.packagingGoal(goals));
-        LOG.info("检测到 Maven 打包完成: config=" + configName
-            + ", goals=" + goals + ", 命中打包目标=" + hitGoal + ", exitCode=0");
-
-        handleBuildSuccess(project, settings, runConfig, targets);
-    }
-
-    // =============================================
-    //  打包成功后：定位 jar → 并发上传
-    // =============================================
-
-    private void handleBuildSuccess(Project project, MavenDeploySettings settings,
-                                    RunConfiguration runConfig, List<MavenDeploySettings.ServerConfig> targets) {
-        String basePath = project.getBasePath();
-        if (basePath == null) {
-            LOG.warn("无法获取项目根目录，跳过自动上传");
-            return;
-        }
-        Path projectBase = Paths.get(basePath);
-        Path moduleDir = workingDirOf(runConfig, projectBase);
-
+        String base = project.getBasePath();
         Path jarPath;
         try {
-            // 固定规则：取最新构建的 jar（先本次构建的模块，再项目根，最后任意模块 target）
-            jarPath = JarResolver.resolve(projectBase, moduleDir);
-        } catch (Exception e) {
-            LOG.warn("查找 jar 失败", e);
-            jarPath = null;
-        }
-
-        if (jarPath == null) {
-            String detail = buildJarNotFoundDetail(projectBase, moduleDir);
-            LOG.warn("已打包成功，但没找到可上传的 jar。" + detail);
-            notifyWarning(project, "Maven 部署未执行", detail);
+            if (base == null || artifacts == null) throw new IOException("无法确认本次 Maven 构建的产物。");
+            jarPath = artifacts.resolve(Paths.get(base));
+        } catch (IOException e) {
+            LOG.info("跳过自动上传：" + e.getMessage());
+            notifyWarning(project, "Maven 部署未执行", e.getMessage());
             return;
         }
 
@@ -146,17 +166,13 @@ public class MavenDeployExecutionListener implements ExecutionListener {
             LOG.warn("jar 的修改时间超过 10 分钟，可能不是本次构建产物: " + jarPath);
         }
 
-        String triggerKey = runConfig.getName() + "|" + jarPath + "|" + modified + "|" + size;
+        String triggerKey = configName + "|" + jarPath + "|" + modified + "|" + size;
         if (isDuplicateTrigger(triggerKey)) {
             LOG.info("同一份 jar 刚刚已经触发过上传，忽略本次重复事件: " + jarPath);
             return;
         }
 
-        final Path finalJar = jarPath;
-        Thread coordinator = new Thread(() -> uploadToServers(project, settings, finalJar, targets),
-            "maven-deploy-auto-upload");
-        coordinator.setDaemon(true);
-        coordinator.start();
+        uploadToServers(project, settings, jarPath, targets);
     }
 
     private void uploadToServers(Project project, MavenDeploySettings settings,
@@ -242,66 +258,6 @@ public class MavenDeployExecutionListener implements ExecutionListener {
             LOG.debug("读取 Maven 运行配置 goals 失败，改用名称判断: " + t);
         }
         return List.of();
-    }
-
-    /**
-     * 读取 Maven 运行配置的工作目录（通常就是被打包的模块目录），用于多模块项目精确定位 jar。
-     */
-    private static Path workingDirOf(RunConfiguration runConfig, Path projectBase) {
-        try {
-            Method getRunnerParameters = findMethod(runConfig.getClass(), "getRunnerParameters");
-            if (getRunnerParameters == null) return null;
-            Object parameters = getRunnerParameters.invoke(runConfig);
-            if (parameters == null) return null;
-
-            Method getWorkingDirPath = findMethod(parameters.getClass(), "getWorkingDirPath");
-            if (getWorkingDirPath == null) return null;
-            Object value = getWorkingDirPath.invoke(parameters);
-            if (value instanceof String path && !path.isBlank()) {
-                Path dir = Paths.get(path.trim());
-                // 有些配置存的是相对项目根的路径
-                if (!dir.isAbsolute() && projectBase != null) {
-                    dir = projectBase.resolve(dir);
-                }
-                if (Files.isDirectory(dir)) return dir.normalize();
-                LOG.debug("Maven 工作目录不存在: " + dir);
-            }
-        } catch (Throwable t) {
-            LOG.debug("读取 Maven 工作目录失败: " + t);
-        }
-        return null;
-    }
-
-    /** 「找不到 jar」时给用户看的详细说明（含实际存在的候选，便于直接照着排查）。 */
-    private static String buildJarNotFoundDetail(Path projectBase, Path moduleDir) {
-        List<Path> found;
-        try {
-            found = JarResolver.listCandidatesFor(projectBase, moduleDir, 5);
-        } catch (Exception e) {
-            LOG.warn("列出候选 jar 失败", e);
-            found = List.of();
-        }
-
-        Path searchDir = (moduleDir != null ? moduleDir : projectBase).resolve("target");
-
-        StringBuilder sb = new StringBuilder("打包成功，但没有找到可上传的 jar。");
-        sb.append("\n选取规则: target 下最新构建的可部署 jar");
-        if (moduleDir != null && !moduleDir.equals(projectBase)) {
-            sb.append("\n模块目录: ").append(moduleDir);
-        }
-        sb.append("\n搜索目录: ").append(searchDir);
-
-        if (found.isEmpty()) {
-            sb.append("\ntarget 下没有可部署的 jar（可能只剩 *-sources / *-javadoc / original-*，或还没打包）。");
-            sb.append("\n请先执行一次 Maven package。");
-        } else {
-            sb.append("\n实际找到:");
-            for (Path p : found) {
-                sb.append("\n• ").append(p.getFileName());
-            }
-            sb.append("\n如果打包正常但仍报这个错，请把 idea.log 里的这段发给插件作者。");
-        }
-        return sb.toString();
     }
 
     private static Method findMethod(Class<?> type, String name) {

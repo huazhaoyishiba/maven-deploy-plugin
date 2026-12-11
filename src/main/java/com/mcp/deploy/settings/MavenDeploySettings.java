@@ -45,6 +45,10 @@ public final class MavenDeploySettings implements PersistentStateComponent<Maven
         public String user = "root";
         /** SSH 密码（为空则用密钥） */
         public String password = "";
+        /** 凭据已转入 PasswordSafe。旧 XML 的 password/keyPassphrase 仅用于迁移。 */
+        public boolean credentialsInSafe;
+        /** 用户在测试连接时确认的 SSH 主机密钥 SHA-256 指纹。 */
+        public String hostKeyFingerprint = "";
         /** SSH 私钥路径 */
         public String privateKeyPath = "";
         /** 私钥 passphrase */
@@ -77,6 +81,8 @@ public final class MavenDeploySettings implements PersistentStateComponent<Maven
             c.port = this.port;
             c.user = this.user;
             c.password = this.password;
+            c.credentialsInSafe = this.credentialsInSafe;
+            c.hostKeyFingerprint = this.hostKeyFingerprint;
             c.privateKeyPath = this.privateKeyPath;
             c.keyPassphrase = this.keyPassphrase;
             c.remoteDir = this.remoteDir;
@@ -88,6 +94,7 @@ public final class MavenDeploySettings implements PersistentStateComponent<Maven
 
         boolean hasSameFormValues(ServerConfig other) {
             return port == other.port
+                && Objects.equals(hostKeyFingerprint, other.hostKeyFingerprint)
                 && Objects.equals(name, other.name)
                 && Objects.equals(host, other.host)
                 && Objects.equals(user, other.user)
@@ -174,12 +181,19 @@ public final class MavenDeploySettings implements PersistentStateComponent<Maven
 
     @Nullable
     @Override
-    public MavenDeploySettings getState() {
-        return this;
+    public synchronized MavenDeploySettings getState() {
+        MavenDeploySettings saved = copy();
+        for (ServerConfig server : saved.servers) {
+            if (server.credentialsInSafe) {
+                server.password = "";
+                server.keyPassphrase = "";
+            }
+        }
+        return saved;
     }
 
     @Override
-    public void loadState(@NotNull MavenDeploySettings state) {
+    public synchronized void loadState(@NotNull MavenDeploySettings state) {
         XmlSerializerUtil.copyBean(state, this);
         migrateIfNeeded();
     }

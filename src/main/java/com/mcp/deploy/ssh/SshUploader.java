@@ -28,12 +28,17 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 /**
  * SSH/SFTP 上传器。
  *
- * <p>上传流程：连接 → 归一化远端目录（支持 {@code ~}、相对路径）→ 上传到
- * {@code xxx.jar.maven-deploy.tmp} → 校验大小 → {@code mv -f} 原子替换 → 执行远程命令。
+ * <p>上传流程：校验主机指纹并连接 → 归一化远端目录（支持 {@code ~}、相对路径）→ 上传到
+ * {@code 临时文件} → 校验大小 → 安全替换 → 执行远程命令。
  * 失败会重试（默认最多 3 次），并把 JSch 的原始错误翻译成可读原因。</p>
  */
 public final class SshUploader {
@@ -43,8 +48,18 @@ public final class SshUploader {
     /** 上传失败后的重试间隔（毫秒），长度即最大尝试次数。 */
     private static final long[] RETRY_DELAYS_MS = {0L, 1500L, 3000L};
 
-    /** 上传过程中的临时文件名后缀，成功后原子替换。 */
-    private static final String TMP_SUFFIX = ".maven-deploy.tmp";
+    /** 同一 IDE 中，同一目标的替换和后置命令共用锁；锁数量有界。 */
+    private static final Object[] TARGET_LOCKS = IntStream.range(0, 256)
+        .mapToObj(i -> new Object()).toArray();
+
+    static String temporaryPath(String dir) {
+        return RemotePath.join(dir, ".maven-deploy-" + UUID.randomUUID() + ".tmp");
+    }
+
+    static Object targetLock(String hostKeyFingerprint, String remotePath) {
+        int hash = Objects.hash(hostKeyFingerprint, remotePath);
+        return TARGET_LOCKS[Math.floorMod(hash, TARGET_LOCKS.length)];
+    }
 
     /** 传输阶段不限制 socket 读超时（0 = 不超时），避免大 jar 被读超时打断。 */
     private static final int TRANSFER_SOCKET_TIMEOUT_MS = 0;
@@ -66,20 +81,27 @@ public final class SshUploader {
      */
     public static boolean upload(Project project, MavenDeploySettings settings,
                                  Path jarPath, MavenDeploySettings.ServerConfig server) {
+        return upload(project, jarPath, server, () -> uploadToServer(project, settings, server, jarPath));
+    }
+
+    static boolean upload(Project project, Path jarPath, MavenDeploySettings.ServerConfig server,
+                          Callable<String> attemptUpload) {
         String label = server.getDisplayLabel();
         int maxAttempts = RETRY_DELAYS_MS.length;
         Exception lastError = null;
+        int attempts = 0;
 
-        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+        while (attempts < maxAttempts) {
+            int attempt = ++attempts;
             try {
-                String remotePath = uploadToServer(project, settings, server, jarPath);
+                String remotePath = attemptUpload.call();
                 notifySuccess(project, server, jarPath, remotePath);
                 return true;
             } catch (Exception e) {
                 lastError = e;
                 LOG.warn("[" + label + "] 第 " + attempt + "/" + maxAttempts + " 次上传失败: " + e.getMessage(), e);
                 // 配置错误（主机/认证信息缺失、本地文件不存在）重试也没用，直接结束
-                if (e instanceof IllegalArgumentException || e instanceof FileNotFoundException) {
+                if (e instanceof DeploymentStopped || e instanceof IllegalArgumentException || e instanceof FileNotFoundException) {
                     break;
                 }
                 if (attempt < maxAttempts) {
@@ -89,7 +111,7 @@ public final class SshUploader {
         }
 
         final String message = lastError == null ? "未知错误" : String.valueOf(lastError.getMessage());
-        LOG.error("[" + label + "] 上传失败（已重试 " + (maxAttempts - 1) + " 次）: " + message, lastError);
+        LOG.warn("[" + label + "] 部署未完成（尝试 " + attempts + " 次）: " + message, lastError);
         notifyFailure(project, label, message);
         return false;
     }
@@ -122,7 +144,12 @@ public final class SshUploader {
         int port = server.port > 0 ? server.port : 22;
         int timeoutMs = connectTimeoutMs(settings);
 
+        if (isBlank(server.hostKeyFingerprint)) {
+            throw new IllegalArgumentException("请先在服务器配置中测试连接，核对主机指纹后保存。");
+        }
+        PinnedHostKey hostKey = new PinnedHostKey(server.hostKeyFingerprint, null);
         JSch jsch = new JSch();
+        jsch.setHostKeyRepository(hostKey);
         Session session = null;
         ChannelSftp sftpChannel = null;
 
@@ -164,31 +191,44 @@ public final class SshUploader {
             if (!remoteName.equals(jarName)) {
                 LOG.info("[" + label + "] 远端重命名: " + jarName + " → " + remoteName);
             }
-            String remotePath = RemotePath.join(remoteDir, remoteName);
-            String tmpPath = remotePath + TMP_SUFFIX;
+            String canonicalDir = sftpChannel.realpath(remoteDir);
+            String remotePath = RemotePath.join(canonicalDir, remoteName);
+            String tmpPath = temporaryPath(canonicalDir);
+            boolean published = false;
+            try {
+                LOG.info("[" + label + "] 上传 " + jarPath + " (" + localSize + " B) → " + remotePath);
+                try (InputStream in = new BufferedInputStream(Files.newInputStream(jarPath), 128 * 1024)) {
+                    sftpChannel.put(in, literalPath(tmpPath), new UploadProgress(label, localSize), ChannelSftp.OVERWRITE);
+                }
+                long uploadedSize = sftpChannel.lstat(literalPath(tmpPath)).getSize();
+                if (uploadedSize != localSize) {
+                    throw new IOException("上传不完整：本地 " + localSize + " B，远端 " + uploadedSize + " B");
+                }
 
-            LOG.info("[" + label + "] 上传 " + jarPath + " (" + localSize + " B) → " + remotePath);
-            try (InputStream in = new BufferedInputStream(Files.newInputStream(jarPath), 128 * 1024)) {
-                sftpChannel.put(in, tmpPath, new UploadProgress(label, localSize), ChannelSftp.OVERWRITE);
-            }
-
-            long uploadedSize = sftpChannel.lstat(tmpPath).getSize();
-            if (uploadedSize != localSize) {
-                throw new IOException("上传不完整：本地 " + localSize + " B，远端 " + uploadedSize + " B");
-            }
-
-            replaceRemoteFile(session, sftpChannel, tmpPath, remotePath, timeoutMs, label);
-            LOG.info("[" + label + "] 上传完成: " + remotePath + " (" + localSize + " B)");
-
-            String cmd = server.remoteCommand;
-            if (!isBlank(cmd)) {
-                int exit = execRemoteCommand(session, cmd, timeoutMs, label);
-                if (exit != 0) {
-                    LOG.warn("[" + label + "] 远程命令返回非 0: " + exit);
+                synchronized (targetLock(server.hostKeyFingerprint, remotePath)) {
+                    Session connected = session;
+                    RemoteCommand commands = command -> execRemoteCommand(connected, command, timeoutMs, label);
+                    replaceRemoteFile(sftpChannel, tmpPath, remotePath, commands);
+                    published = true;
+                    LOG.info("[" + label + "] 已更新 " + remotePath);
+                    runAfterUpload(remotePath, server.remoteCommand, commands);
+                }
+                return remotePath;
+            } finally {
+                if (!published) {
+                    try {
+                        sftpChannel.rm(literalPath(tmpPath));
+                    } catch (SftpException cleanup) {
+                        if (cleanup.id != ChannelSftp.SSH_FX_NO_SUCH_FILE) {
+                            LOG.warn("未能清理本次上传的临时文件 " + tmpPath, cleanup);
+                        }
+                    }
                 }
             }
-            return remotePath;
         } catch (JSchException | SftpException e) {
+            if (hostKey.rejected()) {
+                throw new DeploymentStopped("SSH 主机指纹已变更，请核对服务器身份并重新测试连接。", e);
+            }
             throw new IOException(describeFailure(server, e), e);
         } finally {
             if (sftpChannel != null && sftpChannel.isConnected()) {
@@ -224,6 +264,11 @@ public final class SshUploader {
 
     /** 测试连接（使用 ServerConfig）。 */
     public static String testConnection(MavenDeploySettings.ServerConfig server, int timeoutSeconds) throws Exception {
+        return testConnection(server, timeoutSeconds, null);
+    }
+
+    public static String testConnection(MavenDeploySettings.ServerConfig server, int timeoutSeconds,
+                                        Predicate<String> confirm) throws Exception {
         if (isBlank(server.host)) throw new IllegalArgumentException("请先填写主机地址");
         if (isBlank(server.user)) throw new IllegalArgumentException("请先填写用户名");
         if (isBlank(server.password) && isBlank(server.privateKeyPath)) {
@@ -231,7 +276,9 @@ public final class SshUploader {
         }
 
         int timeoutMs = connectTimeoutMs(timeoutSeconds);
+        PinnedHostKey hostKey = new PinnedHostKey(server.hostKeyFingerprint, confirm);
         JSch jsch = new JSch();
+        jsch.setHostKeyRepository(hostKey);
         Session session = null;
         ChannelSftp sftp = null;
         try {
@@ -248,8 +295,10 @@ public final class SshUploader {
             channel.connect(timeoutMs);
             sftp = (ChannelSftp) channel;
             String home = remoteHome(sftp, server.getDisplayLabel());
+            server.hostKeyFingerprint = hostKey.fingerprint();
             return "连接成功 → " + server.getDisplayLabel() + "（home: " + home + "）";
         } catch (JSchException e) {
+            if (hostKey.rejected()) throw new IOException("SSH 主机指纹未确认。", e);
             throw new IOException(describeFailure(server, e), e);
         } finally {
             if (sftp != null && sftp.isConnected()) sftp.disconnect();
@@ -279,7 +328,7 @@ public final class SshUploader {
 
     private static Properties buildSessionConfig(MavenDeploySettings.ServerConfig server) {
         Properties config = new Properties();
-        config.put("StrictHostKeyChecking", "no");
+        config.put("StrictHostKeyChecking", "yes");
         config.put("PreferredAuthentications", isBlank(server.privateKeyPath)
             ? "password,keyboard-interactive"
             : "publickey,password,keyboard-interactive");
@@ -328,56 +377,60 @@ public final class SshUploader {
         }
     }
 
-    /**
-     * 把临时文件原子替换为目标文件：优先 {@code mv -f}，失败回退 SFTP rename。
-     *
-     * <p>注意：{@code mv} 的结果可能不确定（命令已执行但没读到退出码），此时必须先用
-     * {@code lstat} 判断临时文件是否还在，避免把刚替换好的目标文件又删掉。</p>
-     */
-    private static void replaceRemoteFile(Session session, ChannelSftp sftp,
-                                          String tmpPath, String remotePath, int timeoutMs, String label)
-        throws JSchException, SftpException, IOException {
-        String command = "mv -f '" + shellEscape(tmpPath) + "' '" + shellEscape(remotePath) + "'";
-        boolean moved = false;
-        try {
-            int status = execRemoteCommand(session, command, timeoutMs, label);
-            moved = status == 0;
-            if (!moved) {
-                LOG.warn("[" + label + "] mv 返回 " + status + "，回退为 SFTP rename: " + tmpPath);
-            }
-        } catch (Exception e) {
-            LOG.warn("[" + label + "] mv 执行失败，回退为 SFTP rename: " + e.getMessage());
-        }
-        if (moved) return;
+    @FunctionalInterface
+    interface RemoteCommand {
+        int run(String command) throws JSchException, IOException;
+    }
 
-        // mv 结果不确定：先确认临时文件状态，避免误删已经替换好的目标文件
-        if (!remoteFileExists(sftp, tmpPath)) {
-            if (remoteFileExists(sftp, remotePath)) {
-                LOG.info("[" + label + "] 临时文件已不存在且目标文件存在，视为替换成功: " + remotePath);
-                return;
+    static void replaceRemoteFile(ChannelSftp sftp, String tmpPath, String remotePath, RemoteCommand commands)
+        throws IOException {
+        try {
+            // JSch negotiates posix-rename on OpenSSH. Plain SFTP may refuse to overwrite.
+            sftp.rename(literalPath(tmpPath), literalPath(remotePath));
+            return;
+        } catch (SftpException failure) {
+            if (failure.id != ChannelSftp.SSH_FX_FAILURE && failure.id != ChannelSftp.SSH_FX_OP_UNSUPPORTED) {
+                throw new DeploymentStopped("无法确认远端替换结果，请检查 " + remotePath, failure);
             }
-            throw new IOException("上传失败：临时文件与目标文件都不存在（" + tmpPath + "）");
         }
 
+        // Both paths share a directory. -T prevents moving the JAR inside an existing directory.
+        String command = "mv -fT -- '" + shellEscape(tmpPath) + "' '" + shellEscape(remotePath) + "'";
+        int status;
         try {
-            sftp.rm(remotePath);
-        } catch (SftpException ignored) {
-            // 目标文件本来就不存在
+            status = commands.run(command);
+        } catch (IOException | JSchException e) {
+            throw new DeploymentStopped("无法确认远端替换结果，请检查 " + remotePath, e);
         }
-        try {
-            sftp.rename(tmpPath, remotePath);
-        } catch (SftpException e) {
-            LOG.error("重命名失败，临时文件保留在 " + tmpPath, e);
-            throw new IOException("远端重命名失败（临时文件已保留在 " + tmpPath + "）: " + e.getMessage(), e);
+        if (status != 0) {
+            throw new DeploymentStopped("未能确认安全替换 " + remotePath + "，mv 退出码 " + status, null);
         }
     }
 
-    private static boolean remoteFileExists(ChannelSftp sftp, String path) {
+    static void runAfterUpload(String remotePath, String command, RemoteCommand commands) throws DeploymentStopped {
+        if (isBlank(command)) return;
+        String updated = "JAR 已更新至 " + remotePath + "。";
+        int exit;
         try {
-            sftp.lstat(path);
-            return true;
-        } catch (SftpException e) {
-            return false;
+            exit = commands.run(command);
+        } catch (JSchException | IOException e) {
+            throw new DeploymentStopped(updated + "上传后命令结果未知，请检查服务状态后决定是否重试。", e);
+        }
+        if (exit < 0) {
+            throw new DeploymentStopped(updated + "未收到命令退出码，请检查服务状态后决定是否重试。", null);
+        }
+        if (exit != 0) {
+            throw new DeploymentStopped(updated + "上传后命令失败，退出码 " + exit, null);
+        }
+    }
+
+    private static String literalPath(String path) {
+        return path.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?");
+    }
+
+    static final class DeploymentStopped extends IOException {
+        DeploymentStopped(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

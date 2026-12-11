@@ -8,6 +8,8 @@ import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.util.ThrowableComputable;
 import com.intellij.openapi.ui.Messages;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.ui.JBColor;
@@ -83,11 +85,15 @@ public class MavenDeployToolWindowPanel extends JPanel {
     private JButton editCancelBtn;
     private JLabel editStatusLabel;
     private MavenDeploySettings.ServerConfig editingServer;
+    private MavenDeploySettings.ServerConfig verifiedHost;
+    private int formGeneration;
+    private final Disposable lifetime;
 
-    public MavenDeployToolWindowPanel(Project project, Disposable lifetime) {
+    MavenDeployToolWindowPanel(Project project, Disposable lifetime, GlobalDeploySettings globalSettings) {
         super(new BorderLayout());
         this.project = project;
-        this.globalSettings = GlobalDeploySettings.getInstance(project);
+        this.globalSettings = globalSettings;
+        this.lifetime = lifetime;
         this.settings = globalSettings.snapshot();
 
         cardLayout = new CardLayout();
@@ -479,12 +485,16 @@ public class MavenDeployToolWindowPanel extends JPanel {
     // ==========================================
 
     private void showList() {
+        formGeneration++;
+        verifiedHost = null;
         editingServer = null;
         refreshTable();
         cardLayout.show(cardPanel, CARD_LIST);
     }
 
     private void openEditForm(MavenDeploySettings.ServerConfig server) {
+        formGeneration++;
+        verifiedHost = server;
         editingServer = server;
         formTitleLabel.setText(server == null ? "新建全局服务器" : "编辑全局服务器");
 
@@ -539,21 +549,47 @@ public class MavenDeployToolWindowPanel extends JPanel {
         editStatusLabel.setText("正在测试连接...");
         editStatusLabel.setForeground(JBColor.GRAY);
 
+        int generation = ++formGeneration;
+        tmp.hostKeyFingerprint = fingerprintFor(tmp);
         int timeout = settings.connectTimeout;
         new Thread(() -> {
             try {
-                String result = SshUploader.testConnection(tmp, timeout);
+                String result = SshUploader.testConnection(tmp, timeout, fingerprint -> {
+                    boolean[] accepted = {false};
+                    ApplicationManager.getApplication().invokeAndWait(() -> {
+                        if (!currentForm(generation)) return;
+                        String previous = tmp.hostKeyFingerprint.isEmpty() ? ""
+                            : "\n原指纹：" + tmp.hostKeyFingerprint + "（已变更）";
+                        accepted[0] = Messages.showYesNoDialog(project,
+                            tmp.host + ":" + tmp.port + previous + "\n新指纹：" + fingerprint
+                                + "\n请与服务器管理员提供的指纹核对，一致后再继续。",
+                            "确认 SSH 主机指纹", Messages.getQuestionIcon()) == Messages.YES;
+                    });
+                    return accepted[0];
+                });
                 ApplicationManager.getApplication().invokeLater(() -> {
-                    editStatusLabel.setText(result);
+                    if (!currentForm(generation)) return;
+                    verifiedHost = tmp;
+                    editStatusLabel.setText(result + "，保存配置后生效");
                     editStatusLabel.setForeground(JBColor.GREEN);
                 });
             } catch (Exception e) {
                 ApplicationManager.getApplication().invokeLater(() -> {
+                    if (!currentForm(generation)) return;
                     editStatusLabel.setText("连接失败: " + e.getMessage());
                     editStatusLabel.setForeground(JBColor.RED);
                 });
             }
         }, "maven-deploy-test-conn").start();
+    }
+
+    private boolean currentForm(int generation) {
+        return generation == formGeneration && !Disposer.isDisposed(lifetime);
+    }
+
+    private String fingerprintFor(MavenDeploySettings.ServerConfig server) {
+        return verifiedHost != null && server.port == verifiedHost.port
+            && server.host.equalsIgnoreCase(verifiedHost.host) ? verifiedHost.hostKeyFingerprint : "";
     }
 
     private void saveEditedServer() {
@@ -579,7 +615,19 @@ public class MavenDeployToolWindowPanel extends JPanel {
         server.remoteFileName = remoteFileName;
         server.remoteCommand = editRemoteCommandField.getText().trim();
 
-        if (!globalSettings.saveServer(server, editingServer)) {
+        server.hostKeyFingerprint = fingerprintFor(server);
+        MavenDeploySettings.ServerConfig original = editingServer;
+        boolean saved;
+        try {
+            saved = ProgressManager.getInstance().runProcessWithProgressSynchronously(
+                (ThrowableComputable<Boolean, RuntimeException>) () -> globalSettings.saveServer(server, original),
+                "保存 Maven Deploy 凭据", false, project);
+        } catch (RuntimeException e) {
+            editStatusLabel.setText("保存凭据失败，请检查 IDEA 密码存储设置。");
+            editStatusLabel.setForeground(JBColor.RED);
+            return;
+        }
+        if (!saved) {
             editStatusLabel.setText("服务器配置已变更，请返回列表重新打开后保存");
             editStatusLabel.setForeground(JBColor.RED);
             return;
@@ -619,7 +667,14 @@ public class MavenDeployToolWindowPanel extends JPanel {
             Messages.getQuestionIcon()
         );
         if (result == Messages.YES) {
-            globalSettings.removeServers(ids);
+            try {
+                ProgressManager.getInstance().runProcessWithProgressSynchronously(
+                    () -> globalSettings.removeServers(ids), "删除 Maven Deploy 凭据", false, project);
+            } catch (RuntimeException e) {
+                statusLabel.setText("删除凭据失败，请检查 IDEA 密码存储设置。");
+                refreshTable();
+                return;
+            }
             statusLabel.setText("已删除选中的全局服务器");
         }
     }
@@ -739,10 +794,10 @@ public class MavenDeployToolWindowPanel extends JPanel {
                     }
                 }
                 if (failed == 0) {
-                    statusLabel.setText("全部上传成功: " + ok + " 台");
+                    statusLabel.setText("全部部署成功: " + ok + " 台");
                     statusLabel.setForeground(JBColor.GREEN);
                 } else {
-                    statusLabel.setText("⚠ 上传完成: " + ok + " 成功, " + failed + " 失败（详情见通知/日志）");
+                    statusLabel.setText("部署结果: " + ok + " 成功, " + failed + " 失败（详情见通知/日志）");
                     statusLabel.setForeground(JBColor.ORANGE);
                 }
             });
