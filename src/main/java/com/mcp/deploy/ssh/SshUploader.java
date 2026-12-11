@@ -27,6 +27,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.Properties;
 import java.util.Objects;
 import java.util.UUID;
@@ -38,7 +39,7 @@ import java.util.stream.IntStream;
  * SSH/SFTP 上传器。
  *
  * <p>上传流程：校验主机指纹并连接 → 归一化远端目录（支持 {@code ~}、相对路径）→ 上传到
- * {@code 临时文件} → 校验大小 → 安全替换 → 执行远程命令。
+ * 临时文件 → 校验大小 → 备份已有 JAR → 安全替换 → 执行远程命令。
  * 失败会重试（默认最多 3 次），并把 JSch 的原始错误翻译成可读原因。</p>
  */
 public final class SshUploader {
@@ -208,7 +209,7 @@ public final class SshUploader {
                 synchronized (targetLock(server.hostKeyFingerprint, remotePath)) {
                     Session connected = session;
                     RemoteCommand commands = command -> execRemoteCommand(connected, command, timeoutMs, label);
-                    replaceRemoteFile(sftpChannel, tmpPath, remotePath, commands);
+                    replaceRemoteFile(sftpChannel, tmpPath, remotePath, timeoutMs, commands);
                     published = true;
                     LOG.info("[" + label + "] 已更新 " + remotePath);
                     runAfterUpload(remotePath, server.remoteCommand, commands);
@@ -382,8 +383,10 @@ public final class SshUploader {
         int run(String command) throws JSchException, IOException;
     }
 
-    static void replaceRemoteFile(ChannelSftp sftp, String tmpPath, String remotePath, RemoteCommand commands)
+    static void replaceRemoteFile(ChannelSftp sftp, String tmpPath, String remotePath, int timeoutMs, RemoteCommand commands)
         throws IOException {
+        String backup = RemoteJarBackup.create(sftp, remotePath, LocalDateTime.now(), timeoutMs, commands);
+        if (backup != null) LOG.info("已备份远端旧 JAR：" + backup);
         try {
             // JSch negotiates posix-rename on OpenSSH. Plain SFTP may refuse to overwrite.
             sftp.rename(literalPath(tmpPath), literalPath(remotePath));
@@ -424,7 +427,7 @@ public final class SshUploader {
         }
     }
 
-    private static String literalPath(String path) {
+    static String literalPath(String path) {
         return path.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?");
     }
 
@@ -536,7 +539,7 @@ public final class SshUploader {
         return path;
     }
 
-    private static String shellEscape(String s) {
+    static String shellEscape(String s) {
         return s.replace("'", "'\\''");
     }
 

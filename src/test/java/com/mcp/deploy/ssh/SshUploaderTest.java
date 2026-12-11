@@ -2,6 +2,7 @@ package com.mcp.deploy.ssh;
 
 import com.jcraft.jsch.ChannelSftp;
 import com.jcraft.jsch.HostKeyRepository;
+import com.jcraft.jsch.SftpATTRS;
 import com.jcraft.jsch.SftpException;
 import com.mcp.deploy.settings.MavenDeploySettings;
 import org.junit.jupiter.api.Test;
@@ -15,16 +16,32 @@ class SshUploaderTest {
     @Test
     void failedReplacementPreservesLiveJar() {
         ChannelSftp sftp = new ChannelSftp() {
+            @Override public SftpATTRS lstat(String path) throws SftpException {
+                throw new SftpException(SSH_FX_NO_SUCH_FILE, path);
+            }
             @Override public void rename(String oldPath, String newPath) throws SftpException {
                 throw new SftpException(SSH_FX_FAILURE, "overwrite unsupported");
             }
             @Override public void rm(String path) { fail("Existing JAR must survive"); }
         };
         assertThrows(SshUploader.DeploymentStopped.class,
-            () -> SshUploader.replaceRemoteFile(sftp, "/app/temp", "/app/live.jar", command -> 1));
+            () -> SshUploader.replaceRemoteFile(sftp, "/app/temp", "/app/live.jar", 1000, command -> 1));
         assertNotEquals(SshUploader.temporaryPath("/app"), SshUploader.temporaryPath("/app"));
         assertSame(SshUploader.targetLock("server-key", "/app/live.jar"),
             SshUploader.targetLock("server-key", "/app/live.jar"));
+    }
+
+    @Test
+    void unreadableTargetCannotBeTreatedAsFirstDeployment() {
+        ChannelSftp denied = new ChannelSftp() {
+            @Override public SftpATTRS lstat(String path) throws SftpException {
+                throw new SftpException(SSH_FX_PERMISSION_DENIED, path);
+            }
+            @Override public void rename(String oldPath, String newPath) { fail("Live JAR must remain in place"); }
+        };
+        var error = assertThrows(SshUploader.DeploymentStopped.class, () -> SshUploader.replaceRemoteFile(
+            denied, "/app/temp", "/app/live.jar", 1000, command -> fail("No remote command expected")));
+        assertTrue(error.getMessage().contains("备份旧 JAR 失败"));
     }
 
     @Test
